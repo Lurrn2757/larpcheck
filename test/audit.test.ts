@@ -7,9 +7,10 @@ import { gunzipSync } from "node:zlib";
 import test from "node:test";
 import { chooseModels, investigate, planClaims, type Ask } from "../src/agents.ts";
 import { parseFiles, runnable, safeFiles, writeTest } from "../src/makers.ts";
-import { makeGemini } from "../src/gemini.ts";
+import { askGemini } from "../src/gemini.ts";
 import { checkEvidence } from "../src/evidence.ts";
 import { parseRepoUrl, scope, untar, type Repo } from "../src/repo.ts";
+import { makeTeam } from "../src/server.ts";
 import { larpScore } from "../src/score.ts";
 import type { VerifyEvent } from "../src/types.ts";
 
@@ -19,7 +20,7 @@ const files = new Map([
 ]);
 const repo: Repo = { owner: "o", repo: "r", ref: "HEAD", sha: "a".repeat(40), subdir: "", files };
 const claim = { id: "c1", text: "Predicts moods with deep learning", quote: "Predicts moods with deep learning." };
-const models = chooseModels(false);
+const models = chooseModels(false, true);
 const time = () => ({ wrapUpAt: Date.now() + 5000, signal: AbortSignal.timeout(5000), reviewSignal: AbortSignal.timeout(5000) });
 
 /** Plays back tool calls in order, as the model would. */
@@ -97,7 +98,7 @@ test("score", () => {
   assert.equal(larpScore(["unproven"]), null);
 });
 
-test("the same agents run on Gemini, which gets its own turns back untouched", async () => {
+test("the same agents run on Gemini, which gets its own turns back untouched", async (t) => {
   const sent: any[] = [];
   const replies = [
     [{ thoughtSignature: "sig-1", functionCall: { id: "g1", name: "read_file", args: { path: "src/mood.js" } } }],
@@ -107,7 +108,9 @@ test("the same agents run on Gemini, which gets its own turns back untouched", a
     sent.push(JSON.parse(String(init.body)));
     return Response.json({ candidates: [{ content: { role: "model", parts: replies[sent.length - 1] } }] });
   }) as unknown as typeof fetch;
-  const verdict = await investigate(makeGemini("key", fetcher), chooseModels(true), repo, claim, () => {}, time());
+  const real = globalThis.fetch; globalThis.fetch = fetcher;
+  t.after(() => { globalThis.fetch = real; });
+  const verdict = await investigate((body, signal) => askGemini("key", body, signal), chooseModels(true, true), repo, claim, () => {}, time());
   assert.equal(verdict.status, "partial");
   assert.equal(verdict.model, "gemini-3.8-flash");
   assert.deepEqual(sent[1].contents[1].parts, replies[0]);
@@ -137,4 +140,25 @@ test("a feature that can't exist in a browser is refused, not faked", async () =
   const plan = await writeTest(ask, "m", claim, "", {}, "", AbortSignal.timeout(1000));
   assert.equal(plan.possible, false);
   assert.equal(plan.why, "It needs a server.");
+});
+
+test("when models refuse, others step in, and none reviews its own accusation", async (t) => {
+  const real = globalThis.fetch, asked: string[] = [];
+  t.after(() => { globalThis.fetch = real; delete process.env.LARPCHECK_GEMINI_KEY; });
+  process.env.LARPCHECK_GEMINI_KEY = "key";
+  for (const name of ["ANTHROPIC_API_KEY", "NETLIFY_AI_GATEWAY_KEY"]) delete process.env[name];
+  globalThis.fetch = (async (url: string, init: RequestInit) => {
+    const model = /models\/([^:]+)/.exec(String(url))![1], body = JSON.parse(String(init.body)), tools = body.tools[0].functionDeclarations.map((d: any) => d.name);
+    asked.push(model);
+    if (model === "gemini-3.8-flash") return new Response("slow down", { status: 429 });
+    const first = body.contents.length === 1;
+    const call = tools[0] === "rule" ? ["rule", { ruling: "upheld", note: "ok" }] : first ? ["read_file", { path: "src/mood.js" }] : accuse;
+    return Response.json({ candidates: [{ content: { role: "model", parts: [{ functionCall: { name: call[0], args: call[1] } }] } }] });
+  }) as unknown as typeof fetch;
+  const team = makeTeam();
+  const verdict = await investigate(team.ask, team.models, repo, claim, () => {}, time());
+  assert.equal(verdict.review, "upheld");
+  assert.equal(verdict.model, "gemini-3.6-flash");
+  assert.equal(verdict.reviewModel, "gemini-3-flash-preview");
+  assert.deepEqual(asked, ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.6-flash", "gemini-3-flash-preview"]);
 });

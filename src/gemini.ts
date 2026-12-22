@@ -1,20 +1,27 @@
 import type Anthropic from "@anthropic-ai/sdk";
-import type { Ask } from "./agents.ts";
 
 type Part = { text?: string; thought?: boolean; thoughtSignature?: string; functionCall?: { id?: string; name: string; args?: object }; functionResponse?: object };
 type Content = { role: "user" | "model"; parts: Part[] };
+type Reply = { candidates?: { content?: Content; finishReason?: string }[] };
+
+/** A failed call, with the status so the caller can decide who to ask next. */
+export class GeminiError extends Error { constructor(public status: number, detail: string) { super(`Gemini answered ${status}: ${detail.slice(0, 300)}`); } }
+
+async function post(apiKey: string, model: string, method: string, body: object, signal: AbortSignal): Promise<Response> {
+  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:${method}`, {
+    method: "POST", signal, headers: { "content-type": "application/json", "x-goog-api-key": apiKey }, body: JSON.stringify(body),
+  });
+  if (!res.ok) throw new GeminiError(res.status, await res.text());
+  return res;
+}
+
+const settings = (model: string, maxOutputTokens: number) => ({ maxOutputTokens, ...(model.startsWith("gemini-3") && { thinkingConfig: { thinkingLevel: "low" } }) });
 
 /** Streams plain text, for the agent that writes code. */
 export async function streamGemini(apiKey: string, model: string, system: string, prompt: string, onText: (text: string) => void, signal: AbortSignal): Promise<string> {
-  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse`, {
-    method: "POST", signal,
-    headers: { "content-type": "application/json", "x-goog-api-key": apiKey },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: system }] }, contents: [{ role: "user", parts: [{ text: prompt }] }],
-      generationConfig: { maxOutputTokens: 16_000, thinkingConfig: { thinkingLevel: "low" } },
-    }),
-  });
-  if (!res.ok || !res.body) throw new Error(`Gemini answered ${res.status}: ${(await res.text()).slice(0, 300)}`);
+  const res = await post(apiKey, model, "streamGenerateContent?alt=sse", {
+    systemInstruction: { parts: [{ text: system }] }, contents: [{ role: "user", parts: [{ text: prompt }] }], generationConfig: settings(model, 16_000),
+  }, signal);
   const decoder = new TextDecoder();
   let rest = "", all = "";
   for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
@@ -22,64 +29,56 @@ export async function streamGemini(apiKey: string, model: string, system: string
     rest = lines.pop()!;
     for (const line of lines) {
       if (!line.startsWith("data:")) continue;
-      const data = JSON.parse(line.slice(5)) as { candidates?: { content?: Content }[] };
-      for (const part of data.candidates?.[0]?.content?.parts ?? []) if (part.text && !part.thought) { all += part.text; onText(part.text); }
+      for (const part of (JSON.parse(line.slice(5)) as Reply).candidates?.[0]?.content?.parts ?? []) if (part.text && !part.thought) { all += part.text; onText(part.text); }
     }
   }
-  if (!all) throw new Error("Gemini sent nothing back");
+  if (!all) throw new GeminiError(204, "empty reply");
   return all;
 }
 
+const originals = new WeakMap<object, { model: string; content: Content }>();
+
 /**
  * Lets Gemini do the job of any agent here, which are written against the
- * Anthropic message shape. Gemini needs its own earlier turns back untouched
- * (they carry thought signatures), so the originals are kept alongside.
+ * Anthropic message shape. A Gemini model gets its own earlier turns back
+ * untouched, because they carry signatures of its thinking. Turns taken by
+ * another model are translated, so models can swap mid-conversation.
  */
-export function makeGemini(apiKey: string, fetcher: typeof fetch = fetch): Ask {
-  const originals = new WeakMap<object, Content>();
+export async function askGemini(apiKey: string, body: Anthropic.MessageCreateParamsNonStreaming, signal: AbortSignal): Promise<Anthropic.Message> {
   const calls = new Map<string, { id?: string; name: string }>();
-  let count = 0;
-
-  const toContent = (message: Anthropic.MessageParam): Content => {
+  const contents = body.messages.map((message): Content => {
     if (typeof message.content === "string") return { role: message.role === "assistant" ? "model" : "user", parts: [{ text: message.content }] };
-    const original = originals.get(message.content);
-    if (original) return original;
-    return { role: "user", parts: message.content.flatMap((block): Part[] => {
-      if (block.type === "text") return [{ text: block.text }];
-      if (block.type !== "tool_result") return [];
-      const call = calls.get(block.tool_use_id);
-      return call ? [{ functionResponse: { ...(call.id && { id: call.id }), name: call.name, response: { output: block.content } } }] : [];
+    if (message.role === "assistant") {
+      const original = originals.get(message.content), own = original?.model === body.model;
+      const native = original?.content.parts.filter((p) => p.functionCall) ?? [];
+      const uses = message.content.filter((b): b is Anthropic.ToolUseBlockParam => b.type === "tool_use");
+      uses.forEach((b, i) => calls.set(b.id, { id: own ? native[i]?.functionCall?.id : b.id, name: b.name }));
+      if (own) return original!.content;
+      return { role: "model", parts: message.content.flatMap((b): Part[] => {
+        if (b.type === "text" && b.text) return [{ text: b.text }];
+        // The value Google documents for a call that has no signature from this model.
+        return b.type === "tool_use" ? [{ functionCall: { id: b.id, name: b.name, args: b.input as object }, thoughtSignature: "skip_thought_signature_validator" }] : [];
+      }) };
+    }
+    return { role: "user", parts: message.content.flatMap((b): Part[] => {
+      if (b.type === "text") return [{ text: b.text }];
+      const call = b.type === "tool_result" ? calls.get(b.tool_use_id) : undefined;
+      return call ? [{ functionResponse: { ...(call.id && { id: call.id }), name: call.name, response: { output: (b as Anthropic.ToolResultBlockParam).content } } }] : [];
     }) };
-  };
-
-  return async (body, signal) => {
-    const system = typeof body.system === "string" ? body.system : (body.system ?? []).map((b) => b.text).join("\n");
-    const tools = (body.tools ?? []) as Anthropic.Tool[];
-    const res = await fetcher(`https://generativelanguage.googleapis.com/v1beta/models/${body.model}:generateContent`, {
-      method: "POST", signal,
-      headers: { "content-type": "application/json", "x-goog-api-key": apiKey },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: system }] },
-        contents: body.messages.map(toContent),
-        tools: [{ functionDeclarations: tools.map((t) => ({ name: t.name, description: t.description, parametersJsonSchema: t.input_schema })) }],
-        toolConfig: { functionCallingConfig: { mode: "ANY" } },
-        generationConfig: { maxOutputTokens: body.max_tokens, thinkingConfig: { thinkingLevel: "low" } },
-      }),
-    });
-    if (!res.ok) throw new Error(`Gemini answered ${res.status}: ${(await res.text()).slice(0, 300)}`);
-    const data = (await res.json()) as { candidates?: { content?: Content; finishReason?: string }[] };
-    const original = data.candidates?.[0]?.content;
-    if (!original?.parts?.length) throw new Error(`Gemini sent nothing back (${data.candidates?.[0]?.finishReason ?? "no reason given"})`);
-
-    const content = original.parts.flatMap((part): object[] => {
-      if (part.functionCall) {
-        const id = `gem_${++count}`;
-        calls.set(id, part.functionCall);
-        return [{ type: "tool_use", id, name: part.functionCall.name, input: part.functionCall.args ?? {} }];
-      }
-      return part.text && !part.thought ? [{ type: "text", text: part.text }] : [];
-    });
-    originals.set(content, { role: "model", parts: original.parts });
-    return { content, model: body.model } as unknown as Anthropic.Message;
-  };
+  });
+  const res = await post(apiKey, body.model, "generateContent", {
+    systemInstruction: { parts: [{ text: typeof body.system === "string" ? body.system : (body.system ?? []).map((b) => b.text).join("\n") }] },
+    contents,
+    tools: [{ functionDeclarations: ((body.tools ?? []) as Anthropic.Tool[]).map((t) => ({ name: t.name, description: t.description, parametersJsonSchema: t.input_schema })) }],
+    toolConfig: { functionCallingConfig: { mode: "ANY" } },
+    generationConfig: settings(body.model, body.max_tokens),
+  }, signal);
+  const candidate = ((await res.json()) as Reply).candidates?.[0];
+  if (!candidate?.content?.parts?.length) throw new GeminiError(204, candidate?.finishReason ?? "empty reply");
+  const content = candidate.content.parts.flatMap((part): object[] => {
+    if (part.functionCall) return [{ type: "tool_use", id: `call_${crypto.randomUUID().slice(0, 12)}`, name: part.functionCall.name, input: part.functionCall.args ?? {} }];
+    return part.text && !part.thought ? [{ type: "text", text: part.text }] : [];
+  });
+  originals.set(content, { model: body.model, content: { role: "model", parts: candidate.content.parts } });
+  return { content, model: body.model } as unknown as Anthropic.Message;
 }

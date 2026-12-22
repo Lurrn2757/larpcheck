@@ -33,7 +33,7 @@ export type VerifyEvent =
   | { type: "error"; message: string };
 
 /** A test written from the README's promise, before anyone writes the feature. */
-export interface TestPlan { possible: boolean; why: string; contract: string; checks: string; test: string }
+export interface TestPlan { possible: boolean; why: string; contract: string; checks: string; test: string; model: string }
 export type TestEvent = { type: "test"; plan: TestPlan } | { type: "error"; message: string };
 export type BuildEvent =
   | { type: "code"; text: string }

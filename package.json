@@ -6,7 +6,7 @@
   "description": "An AI agent that checks whether a GitHub repo really does what its README claims.",
   "scripts": {
     "build": "node scripts/build.mjs",
-    "test": "node --experimental-strip-types --test test/*.test.ts",
+    "test": "node scripts/test.mjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

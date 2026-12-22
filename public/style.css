@@ -65,7 +65,7 @@ form:focus-within { outline: 3px solid var(--gold); outline-offset: 2px; }
 .drone-label { background: var(--ink); color: var(--agent); }
 .tag { color: #fff; } .tag.fake { background: var(--fake); } .tag.missing { background: var(--missing); }
 #tooltip { position: fixed; background: var(--paper); pointer-events: none; }
-.no-city { background: linear-gradient(#1b1533, #7c4462); } .no-city #city { display: none; }
+.no-city { background: linear-gradient(#1b1533, #7c4462); } .no-city #city, .no-city .own { display: none; }
 @keyframes pulse { from { opacity: .25; } }
 
 @media (max-width: 820px) {

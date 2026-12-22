@@ -43,15 +43,15 @@ README ─▶ planner ─▶ up to 6 claims
                      reviewer (a different model) ─▶ verdict
 ```
 
-| Role | With a Gemini key | Without one |
-| --- | --- | --- |
-| Planner | Gemini 3.8 Flash | Claude Sonnet 5.5 |
-| Investigator | Gemini 3.8 Flash | Claude Haiku 5.5 |
-| Reviewer | Claude Haiku 5.5 | Claude Sonnet 5.5 |
-| Tester | Claude Sonnet 5.5 | Claude Haiku 5.5 |
-| Builder | Gemini 3.8 Flash | Claude Sonnet 5.5 |
+| Role | Gemini and Claude | Only Gemini | Only Claude |
+| --- | --- | --- | --- |
+| Planner | Gemini 3.8 Flash | Gemini 3.8 Flash | Claude Sonnet 5.5 |
+| Investigator | Gemini 3.8 Flash | Gemini 3.8 Flash | Claude Haiku 5.5 |
+| Reviewer | Claude Haiku 5.5 | Gemini 3.6 Flash | Claude Sonnet 5.5 |
+| Tester | Claude Sonnet 5.5 | Gemini 3.6 Flash | Claude Haiku 5.5 |
+| Builder | Gemini 3.8 Flash | Gemini 3.8 Flash | Claude Sonnet 5.5 |
 
-If Gemini fails or hits a rate limit, Claude Haiku 5.5 takes over that step, and Claude Sonnet 5.5 does the reviewing. Results name the models that investigated, reviewed and built.
+If a model is busy or refuses, the next one steps in, even in the middle of an investigation. No model may review its own accusation or build against its own test. Results name the models that did the work.
 
 ### Making a fake real
 

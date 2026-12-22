@@ -85,7 +85,7 @@ export async function writeTest(ask: Ask, model: string, claim: Claim, finding: 
   }, signal);
   const input = message.content.find((b): b is Anthropic.ToolUseBlock => b.type === "tool_use" && b.name === "write_test")?.input as Record<string, unknown> | undefined;
   if (!input) throw new Error("The tester sent no test.");
-  const plan: TestPlan = { possible: input.possible === true, why: str(input.why, 400), contract: str(input.contract, 1500), checks: str(input.checks, 300), test: str(input.test, 12_000) };
+  const plan: TestPlan = { possible: input.possible === true, why: str(input.why, 400), contract: str(input.contract, 1500), checks: str(input.checks, 300), test: str(input.test, 12_000), model: message.model ?? model };
   if (plan.possible && !plan.test) throw new Error("The tester sent an empty test.");
   return plan;
 }
