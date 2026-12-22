@@ -6,7 +6,7 @@ import type { Write } from "./makers.ts";
 import { UserError, type RepoRef } from "./repo.ts";
 import type { Claim } from "./types.ts";
 
-const GEMINI = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3-flash-preview", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"];
+const GEMINI = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3-flash-preview"], LITE = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"];
 const CLAUDE = ["claude-haiku-5-5", "claude-sonnet-5-5"];
 
 const geminiKey = () => process.env.LARPCHECK_GEMINI_KEY?.trim() || "";
@@ -36,9 +36,9 @@ function rest(model: string, ms: number, why: string) {
 /** The host stops every request at 30 seconds, so work pauses just before that. */
 export const deadline = () => AbortSignal.timeout(25_500);
 
-/** Asks the preferred model, then the others in turn, until one answers. */
-async function relay<T>(preferred: string, avoid: string | undefined, signal: AbortSignal, call: (model: string) => Promise<T>, started = () => false): Promise<T> {
-  const order = [...new Set([preferred, ...(preferred.startsWith("gemini") ? [...GEMINI, ...CLAUDE] : [...CLAUDE, ...GEMINI])])]
+/** Asks the preferred model, then the others in turn, until one answers. Small models come last for hard work. */
+async function relay<T>(preferred: string, avoid: string | undefined, hard: boolean, signal: AbortSignal, call: (model: string) => Promise<T>, started = () => false): Promise<T> {
+  const order = [...new Set([preferred, ...(!preferred.startsWith("gemini") ? [...CLAUDE, ...GEMINI, ...LITE] : hard ? [...GEMINI, ...CLAUDE, ...LITE] : [...GEMINI, ...LITE, ...CLAUDE])])]
     .filter((m) => m !== avoid && (m.startsWith("gemini") ? geminiKey() : claudeAccess()));
   if (!order.length) throw new UserError("No AI service is connected to this site yet.");
   for (;;) {
@@ -63,7 +63,7 @@ async function relay<T>(preferred: string, avoid: string | undefined, signal: Ab
 
 export function makeTeam(): { ask: Ask; models: Models } {
   const models = chooseModels(Boolean(geminiKey()), Boolean(claudeAccess()));
-  const ask: Ask = (body, signal, avoid) => relay(body.model, avoid, signal, async (model) => {
+  const ask: Ask = (body, signal, avoid) => relay(body.model, avoid, body.max_tokens > 5000, signal, async (model) => {
     const patience = AbortSignal.any([signal, AbortSignal.timeout(body.max_tokens > 5000 ? 22_000 : 11_000)]);
     return model.startsWith("gemini") ? askGemini(geminiKey(), { ...body, model }, patience) : askClaude({ ...body, model }, patience);
   });
@@ -76,7 +76,7 @@ export function makeWriter(avoid?: string): { write: Write; used: () => string }
   const write: Write = (system, prompt, onText, signal, sofar = "") => {
     let begun = false;
     const text = (piece: string) => { begun = true; onText(piece); };
-    return relay(chooseModels(Boolean(geminiKey()), Boolean(claudeAccess())).builder, avoid, signal, async (model) => {
+    return relay(chooseModels(Boolean(geminiKey()), Boolean(claudeAccess())).builder, avoid, true, signal, async (model) => {
       used = model;
       // Stop waiting for a model that hasn't written anything, but never cut off one that has.
       const silence = new AbortController(), timer = setTimeout(() => { if (!begun) silence.abort(); }, 10_000);

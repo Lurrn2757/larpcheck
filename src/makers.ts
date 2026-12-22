@@ -50,7 +50,7 @@ const WRITE_TEST: Anthropic.Tool = {
       why: { type: "string", description: "If not possible, one plain sentence saying what it would need. Otherwise empty." },
       contract: { type: "string", description: "What the builder must know to be testable: element ids, where output appears. Never mention test inputs or expected values." },
       checks: { type: "string", description: "One plain sentence for the audience saying what the test proves." },
-      test: { type: "string", description: "Body of an async function that receives t." },
+      test: { type: "string", description: "Plain statements only, starting straight away. Don't wrap them in a function." },
     },
     required: ["possible", "why", "contract", "checks", "test"],
   },
@@ -69,11 +69,28 @@ The app is already open on a fresh page with empty storage. Your code is the bod
 
 Rules:
 - Test behaviour a user can see, using the ids that exist in the HTML. If the feature needs a new element, choose an id and put it in the contract.
-- Defeat the fake: use several different inputs, and repeat one if randomness could pass by luck. For anything that classifies text, use only obvious inputs, and check that results are stable and that clearly opposite inputs differ. Don't demand one exact label.
+- Every t.check must be able to fail on its own. Never join two conditions with ||.
+- Defeat the fake: use several different inputs. If the fake is random, run the same input 4 times and check that all 4 results match. For anything that classifies text, use only obvious inputs, and check that results are stable and that clearly opposite inputs differ. Don't demand one exact label.
 - When a result replaces an older one, wait for it properly: note that an intermediate "working" message may show first.
 - Finish within 25 seconds. No reloading, no network, no dialogs, no imports.
 - Write failure messages that say what was expected and what happened, without revealing how the test works.
 - possible is false if the feature depends on other people, other devices, live outside data or a paid service. A small model trained in the browser is a genuine neural network.
+
+Example of the right form, for a feature that labels text:
+const label = async (text) => {
+  await t.type("#input", text);
+  await t.click("#go");
+  await t.until(() => /Result: \\w+/.test(t.text("#out")), "No result appeared.");
+  return t.text("#out");
+};
+t.note("Same words, four times");
+const same = [];
+for (let i = 0; i < 4; i++) same.push(await label("clearly one kind"));
+t.check(new Set(same).size === 1, "The same words got different results.");
+const other = await label("clearly the opposite kind");
+t.check(other !== same[0], "Opposite words got the same result.");
+
+If the page shows extra detail beside the result, such as a percentage, compare only the result itself.
 ${UNTRUSTED} Answer only by calling write_test.`;
 
 export async function writeTest(ask: Ask, model: string, claim: Claim, finding: string, files: Files, problem: string, signal: AbortSignal): Promise<TestPlan> {
@@ -85,9 +102,15 @@ export async function writeTest(ask: Ask, model: string, claim: Claim, finding: 
   }, signal);
   const input = message.content.find((b): b is Anthropic.ToolUseBlock => b.type === "tool_use" && b.name === "write_test")?.input as Record<string, unknown> | undefined;
   if (!input) throw new Error("The tester sent no test.");
-  const plan: TestPlan = { possible: input.possible === true, why: str(input.why, 400), contract: str(input.contract, 1500), checks: str(input.checks, 300), test: str(input.test, 12_000), model: message.model ?? model };
+  const plan: TestPlan = { possible: input.possible === true, why: str(input.why, 400), contract: str(input.contract, 1500), checks: str(input.checks, 300), test: asBody(str(input.test, 12_000)), model: message.model ?? model };
   if (plan.possible && !plan.test) throw new Error("The tester sent an empty test.");
   return plan;
+}
+
+/** Models often send a whole function when asked for its body. Either way, the result here is a body that runs. */
+export function asBody(test: string): string {
+  const code = test.replace(/^```\w*\n([\s\S]*?)\n?```\s*$/, "$1").trim().replace(/^export\s+default\s+/, "");
+  return /^(async\s+)?(function\b[^(]*\([^)]*\)\s*\{|\(?\s*\w*\s*\)?\s*=>)/.test(code) ? `return (${code.replace(/;+\s*$/, "")})(t);` : code;
 }
 
 // ---------------------------------------------------------------- builder
@@ -97,6 +120,8 @@ const BUILDER = `You turn a fake feature in a small web app into a real one. Wri
 Rules:
 - Plain HTML, CSS and JavaScript modules with relative imports. It runs in a sealed browser page: no network, no packages, no keys. localStorage works.
 - Remove the fake completely: hardcoded results, random numbers posing as answers, pretend delays.
+- Build only this one feature. Leave everything else exactly as it is, even if it looks fake.
+- Never invent, clamp or pad a number the user sees, such as a confidence score.
 - Keep existing element ids, file names, exported names and looks, and keep every other feature working.
 - If the claim says AI or neural network, build a real one: for example a small network trained in the browser at startup on examples you write into the code. It must be deterministic, so seed any randomness. Train in under 1 second. Give it at least 14 varied example phrases per label, in everyday words, handle word endings, and make clearly happy and clearly sad entries land on different labels.
 - If a hidden test fails, you get its message. Fix the cause. Never special-case an input.

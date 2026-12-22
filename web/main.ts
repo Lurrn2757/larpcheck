@@ -2,6 +2,7 @@ import { larpScore } from "../src/score.ts";
 import type { CityFile, Claim, PlanEvent, SourceReply, Status, Verdict, VerifyEvent } from "../src/types.ts";
 import { AGENT_COLORS, City } from "./city.ts";
 import { events } from "./net.ts";
+import { mute, sounds, wake } from "./sound.ts";
 import { Workshop } from "./workshop.ts";
 
 declare const OWN_FILES: CityFile[];
@@ -12,9 +13,25 @@ const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as 
 const make = (tag: string, className = "", text = "") => { const el = document.createElement(tag); if (className) el.className = className; if (text) el.textContent = text; return el; };
 const LABEL: Record<Status, string> = { real: "Real", partial: "Partly real", fake: "Cardboard", missing: "Never built", unproven: "Can't prove" };
 
+/** A stamp that lands across the city at the big moments. */
+function slam(text: string, kind: string) {
+  const el = $("slam"); el.textContent = text; el.className = ""; void el.offsetWidth; el.className = `go ${kind}`;
+}
+const speaker = $<HTMLButtonElement>("sound");
+speaker.addEventListener("click", () => { const off = speaker.getAttribute("aria-pressed") === "true"; mute(off); speaker.setAttribute("aria-pressed", String(!off)); speaker.textContent = off ? "Sound off" : "Sound on"; });
+addEventListener("pointerdown", wake); addEventListener("keydown", wake);
+
+function countTo(el: HTMLElement, value: number) {
+  const from = parseInt(el.textContent ?? "", 10) || 0, start = performance.now();
+  const step = (now: number) => { const t = Math.min(1, (now - start) / 1100); el.textContent = `${Math.round(from + (value - from) * (1 - (1 - t) ** 3))}%`; if (t < 1) requestAnimationFrame(step); };
+  requestAnimationFrame(step);
+}
+
 let city: City | null = null;
 try {
   city = new City($("city") as unknown as HTMLCanvasElement, $("overlay"), $("tooltip"));
+  city.onFall = () => { sounds.crash(); slam("Cardboard", "fake"); };
+  city.onRise = () => { sounds.rise(); setTimeout(() => slam("Made real", "real"), 1500); };
   city.build(OWN_FILES); city.idle();
 } catch (error) { console.error(error); document.body.classList.add("no-city"); }
 
@@ -59,7 +76,7 @@ async function check(url: string) {
     }
     if (!repo || !claims.length) throw new Error("The check stopped early. Try again.");
     status.textContent = `${claims.length} agents are checking ${claims.length} claims…`;
-    city?.startWork(claims.length);
+    city?.startWork(claims.length); sounds.launch();
     const verdicts = await Promise.all(claims.map((claim, i) => verify(repo!, claim, i, id)));
     if (id !== run) return;
     finish(verdicts);
@@ -81,7 +98,7 @@ async function verify(repo: RepoInfo, claim: Claim, i: number, id: number): Prom
   try {
     for await (const event of events<VerifyEvent>("/api/verify", { owner: repo.owner, repo: repo.repo, sha: repo.sha, subdir: repo.subdir, claim })) {
       if (id !== run) return null;
-      if (event.type === "read") { log.textContent = `Reading ${event.path}, lines ${event.from} to ${event.to}`; city?.agentReads(i, event.path); }
+      if (event.type === "read") { log.textContent = `Reading ${event.path}, lines ${event.from} to ${event.to}`; city?.agentReads(i, event.path); sounds.scan(); }
       if (event.type === "search") { log.textContent = `Searched “${event.query}”: ${event.total === 1 ? "1 match" : `${event.total} matches`}`; city?.agentSearches(i, event.hits); }
       if (event.type === "challenge") { log.textContent = "A second AI is arguing the project's side…"; stamp.textContent = "In review"; }
       if (event.type === "saved") saved = event.at;
@@ -129,7 +146,7 @@ function finish(verdicts: (Verdict | null)[]) {
   const steps = done.reduce((n, v) => n + v.steps, 0);
   status.className = "status"; status.textContent = `Done. ${[...new Set(done.map((v) => v.model))].join(" and ") || "The agents"} made ${steps} reads and searches.`;
   result.hidden = false; $("before").hidden = true;
-  $("score").textContent = score === null ? "?" : `${score}%`;
+  $("score").textContent = score === null ? "?" : "0%"; if (score !== null) countTo($("score"), score);
   $("score-label").textContent = score === null ? "Nothing here could be proved either way." : score === 0 ? "LARP. Every claim it could settle holds up." : score < 40 ? "LARP. Mostly real, with some set dressing." : score < 75 ? "LARP. Part product, part film set." : "LARP. Mind the cardboard.";
 }
 
@@ -187,7 +204,7 @@ async function work(todo: Case[], shop: Workshop) {
 function rescore() {
   const before = larpScore(cases.map((c) => c.verdict.status)), after = larpScore(cases.map((c) => (c.fixed ? "real" : c.verdict.status)));
   $("before").hidden = false; $("before").textContent = `${before}%`;
-  $("score").textContent = `${after}%`;
+  countTo($("score"), after ?? 0);
   $("score-label").textContent = after === 0 ? "LARP. The film set is a real place now." : "LARP, and falling.";
 }
 

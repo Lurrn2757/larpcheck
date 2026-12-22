@@ -3,6 +3,7 @@ import type { Files } from "../src/makers.ts";
 import type { BuildEvent, Claim, PlanEvent, TestEvent, TestPlan } from "../src/types.ts";
 import { events } from "./net.ts";
 import { runTest, show } from "./sandbox.ts";
+import { sounds } from "./sound.ts";
 
 type RepoInfo = Extract<PlanEvent, { type: "repo" }>;
 export interface Outcome { ok: boolean; message: string; model: string; /** Trying again won't help. */ final: boolean }
@@ -31,6 +32,7 @@ export class Workshop {
   private hide() { $("workshop").hidden = true; $("stage").replaceChildren(); document.body.classList.remove("building"); this.onLayout(); }
 
   private step(at: number, state: "now" | "good" | "bad", text = STEPS[at]) {
+    if (state === "bad" || (at === 1 && state === "good")) sounds.fail();
     const li = $("shop-steps").children[at] as HTMLElement; li.className = state; li.title = text;
     li.textContent = text.length > 100 ? `${text.slice(0, text.lastIndexOf(" ", 97))}…` : text;
   }
@@ -59,7 +61,7 @@ export class Workshop {
     this.failed.add(claim.id);
     // 1 and 2: a test is only worth something if the fake fails it.
     let plan: TestPlan | null = null, problem = "", first = "";
-    for (let tries = 0; tries < 2; tries++) {
+    for (let tries = 0; tries < 3; tries++) {
       this.step(0, "now"); this.say("Writing a test…"); $("code-title").textContent = "The test, hidden from the builder";
       const next = await this.ask<TestEvent>("/api/prove", { claim, finding, changed: this.changed, problem, fresh });
       if (next.type !== "test") throw new Error("No test arrived. Try again.");
@@ -83,7 +85,7 @@ export class Workshop {
       try {
         for await (const event of events<BuildEvent>("/api/build", { ...this.where(), claim, contract: plan.contract, testedBy: plan.model, changed: { ...this.changed, ...work }, failure, fresh })) {
           if (this.closed) throw new Error("Stopped.");
-          if (event.type === "code") { code.append(event.text); code.scrollTop = code.scrollHeight; }
+          if (event.type === "code") { sounds.key(); code.append(event.text); code.scrollTop = code.scrollHeight; }
           if (event.type === "saved") $("code-title").textContent = "Saved code from an earlier run, tested again now";
           if (event.type === "error") trouble = event.message;
           if (event.type === "files") { made = event.files; model = event.model; }

@@ -110,7 +110,11 @@ export class City {
   private hovered: Building | null = null;
   private inset = { left: 0, right: 0, bottom: 0 };
   private slow = 0;
+  private shake = 0;
+  private first = true;
   onPick: (path: string) => void = () => {};
+  onFall: () => void = () => {};
+  onRise: () => void = () => {};
 
   constructor(private canvas: HTMLCanvasElement, private overlay: HTMLElement, private tooltip: HTMLElement) {
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: "high-performance" });
@@ -130,7 +134,7 @@ export class City {
     const sun = new THREE.DirectionalLight("#ffb08a", 2.6); sun.position.set(-55, 32, -62);
     const fill = new THREE.DirectionalLight("#9fa6ff", 1.2); fill.position.set(60, 35, 70);
     this.scene.add(sun, fill);
-    this.makeSky();
+    this.makeSky(); this.makeTraffic();
 
     let down = [0, 0];
     canvas.addEventListener("pointermove", (e) => { this.pointer.set((e.offsetX / canvas.clientWidth) * 2 - 1, 1 - (e.offsetY / canvas.clientHeight) * 2); this.pointerPx = [e.offsetX, e.offsetY]; });
@@ -155,6 +159,61 @@ export class City {
     this.camera.aspect = w / h;
     this.camera.setViewOffset(w, h, (this.inset.right - this.inset.left) / 2, this.inset.bottom / 2, w, h);
     this.camera.updateProjectionMatrix();
+  }
+
+  /** Head and tail lights running along the grid outside the city. */
+  private makeTraffic() {
+    const n = 420, lane = new Float32Array(n * 3), look = new Float32Array(n * 2);
+    for (let i = 0; i < n; i++) {
+      const line = Math.round((Math.random() - 0.5) * 44) * 4, way = Math.random() < 0.5 ? -1 : 1;
+      lane.set([line + way * 0.16, Math.random() * 240, way * (5 + Math.random() * 9)], i * 3); look.set([Math.random() < 0.5 ? 0 : 1, way], i * 2);
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(n * 3), 3)); g.setAttribute("lane", new THREE.BufferAttribute(lane, 3)); g.setAttribute("look", new THREE.BufferAttribute(look, 2));
+    this.traffic = new THREE.Points(g, new THREE.ShaderMaterial({
+      transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, uniforms: { uTime: time, uSpan: { value: 30 } },
+      vertexShader: /* glsl */ `
+        attribute vec3 lane; attribute vec2 look; uniform float uTime, uSpan; varying vec3 vC;
+        void main(){
+          float along = mod(lane.y + uTime * lane.z, 240.0) - 120.0;
+          vec3 p = look.x < 0.5 ? vec3(lane.x, 0.0, along) : vec3(along, 0.0, lane.x);
+          float inside = step(abs(p.x), uSpan * 0.5 + 0.6) * step(abs(p.z), uSpan * 0.5 + 0.6);
+          vec4 v = modelViewMatrix * vec4(p, 1.0);
+          vC = (look.y > 0.0 ? vec3(1.6, 1.15, 0.7) : vec3(1.7, 0.25, 0.3)) * (1.0 - inside) * smoothstep(120.0, 70.0, abs(along));
+          gl_PointSize = clamp(150.0 / -v.z, 1.5, 9.0); gl_Position = projectionMatrix * v;
+        }`,
+      fragmentShader: `varying vec3 vC; void main(){ float d = length(gl_PointCoord - 0.5); gl_FragColor = vec4(vC * smoothstep(0.5, 0.05, d), 1.0); }`,
+    }));
+    this.traffic.position.y = -0.15; this.traffic.frustumCulled = false; this.scene.add(this.traffic);
+  }
+  private traffic!: THREE.Points<THREE.BufferGeometry, THREE.ShaderMaterial>;
+
+  private shockwave(b: Building, color: string, start: number, reach: number) {
+    const m = new THREE.ShaderMaterial({ transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, uniforms: { uColor: { value: new THREE.Color(color) }, uAge: { value: 0 } },
+      vertexShader: `varying vec2 vP; void main(){ vP = position.xy; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+      fragmentShader: `varying vec2 vP; uniform vec3 uColor; uniform float uAge; void main(){ float r = length(vP); float a = smoothstep(uAge - 0.16, uAge, r) * (1.0 - smoothstep(uAge, uAge + 0.015, r)); gl_FragColor = vec4(uColor * a * (1.0 - uAge) * 2.2, 1.0); }` });
+    const ring = new THREE.Mesh(new THREE.CircleGeometry(1, 72), m); ring.rotation.x = -Math.PI / 2; ring.position.set(b.x, 0.5, b.z); ring.scale.setScalar(reach); this.town.add(ring);
+    this.tweens.push({ start, length: 1.5, step: (t) => { m.uniforms.uAge.value = 1 - (1 - t) ** 2.2; if (t === 1) this.town.remove(ring); } });
+  }
+
+  private beacon(b: Building) {
+    const g = new THREE.CylinderGeometry(1, 1, 1, 32, 1, true); g.translate(0, 0.5, 0);
+    const m = new THREE.ShaderMaterial({ transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, uniforms: { uPower: { value: 0 }, uTime: time },
+      vertexShader: `varying float vY; void main(){ vY = position.y; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+      fragmentShader: `varying float vY; uniform float uPower, uTime; void main(){ gl_FragColor = vec4(vec3(1.0, 0.7, 0.28) * uPower * pow(1.0 - vY, 1.6) * (0.24 + 0.05 * sin(uTime * 3.0 + vY * 30.0)), 1.0); }` });
+    const pillar = new THREE.Mesh(g, m); pillar.position.set(b.x, 0, b.z); pillar.scale.set(b.w * 0.85, 75, b.w * 0.85); this.town.add(pillar);
+    this.tweens.push({ start: time.value + 1.5, length: 6, step: (t) => { m.uniforms.uPower.value = t < 0.08 ? t / 0.08 * 1.5 : 0.22 + 1.28 * (1 - Math.min(1, (t - 0.08) / 0.7)); } });
+  }
+
+  private firework(x: number, y: number, z: number, color: string, start: number) {
+    const n = 130, at = new Float32Array(n * 3), v = Array.from({ length: n }, () => new THREE.Vector3().randomDirection().multiplyScalar(5 + Math.random() * 3.5));
+    const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.BufferAttribute(at, 3));
+    const m = new THREE.PointsMaterial({ color: new THREE.Color(color).multiplyScalar(2.4), size: 0.32, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending });
+    const burst = new THREE.Points(g, m); burst.position.set(x, y, z); burst.frustumCulled = false; this.town.add(burst);
+    this.tweens.push({ start, length: 1.9, step: (t) => {
+      const e = 1 - (1 - t) ** 3; v.forEach((d, i) => { at[i * 3] = d.x * e; at[i * 3 + 1] = d.y * e - 3.4 * t * t; at[i * 3 + 2] = d.z * e; });
+      g.attributes.position.needsUpdate = true; m.opacity = t === 0 ? 0 : (1 - t) ** 1.3; if (t === 1) this.town.remove(burst);
+    } });
   }
 
   private makeSky() {
@@ -195,7 +254,7 @@ export class City {
   build(files: CityFile[]) {
     this.clear();
     const { plots, districts, span } = layoutCity(files);
-    this.span = span;
+    this.span = span; this.traffic.material.uniforms.uSpan.value = span;
     for (const d of districts) {
       const slab = new THREE.Mesh(box, new THREE.MeshLambertMaterial({ color: new THREE.Color("#2b2150").lerp(new THREE.Color("#5b4688"), Math.min(d.depth, 4) / 5) }));
       slab.scale.set(d.w, 0.12, d.d); slab.position.set(d.x, -0.2 + d.depth * 0.1, d.z);
@@ -205,9 +264,13 @@ export class City {
     plots.forEach((plot) => {
       const folder = plot.file.path.split("/").slice(0, -1).join("/");
       if (!hue.has(folder)) hue.set(folder, hue.size);
-      this.addBuilding(plot, FACADES[hue.get(folder)! % FACADES.length], Math.hypot(plot.x, plot.z) / span * 1.1);
+      this.addBuilding(plot, FACADES[hue.get(folder)! % FACADES.length], Math.hypot(plot.x, plot.z) / span * 1.1 + (this.first ? 0.5 : 0));
     });
-    this.home(0);
+    if (this.first && !still) {
+      // Open high over the grid and swoop down to the skyline.
+      this.camera.position.set(-span * 2.6, span * 4.2, -span * 1.6); this.controls.target.set(0, 0, 0); this.home(4.2);
+    } else this.home(this.first ? 0 : 1.8);
+    this.first = false;
   }
 
   private addBuilding(plot: Plot, base: THREE.Color, delay: number): Building {
@@ -360,6 +423,8 @@ export class City {
     };
     wall(b.d, b.w / 2, 0, Math.PI / 2, 0.75); wall(b.d, -b.w / 2, 0, -Math.PI / 2, 0.95); wall(b.w, 0, -b.d / 2, Math.PI, 0.5);
     this.dust(b);
+    this.shockwave(b, "#ff8a5c", time.value + 1.05, 17);
+    this.tweens.push({ start: time.value + 0.95, length: 0.01, step: (t) => { if (t === 1) { this.shake = 1; this.onFall(); } } });
     b.mesh.visible = false; b.set = set; this.town.add(set);
     b.tag = this.tag("Cardboard", "fake", b.file.path);
     this.tags.push({ el: b.tag, at: new THREE.Vector3(b.x, b.h + 0.9, b.z + b.d / 2) });
@@ -390,7 +455,9 @@ export class City {
   private celebrate(b: Building, tag: HTMLElement) {
     b.status = "real"; b.rise = 0; b.delay = 0.9; b.lit = 1; b.tint = 1;
     tag.className = "tag real"; tag.textContent = "Made real";
-    this.focus(b.file.path); this.sparks(b);
+    this.focus(b.file.path); this.sparks(b); this.beacon(b); this.onRise();
+    this.shockwave(b, "#ffc65c", time.value + 1.6, 30);
+    ["#ffc65c", "#7ff0ff", "#ff9ecb", "#a5ff9e", "#ffc65c"].forEach((c, i) => this.firework(b.x + (Math.random() - 0.5) * 16, b.h + 5 + Math.random() * 6, b.z - 4 - Math.random() * 10, c, time.value + 2 + i * 0.42));
   }
 
   private sparks(b: Building) {
@@ -462,7 +529,11 @@ export class City {
     }
     this.controls.update();
     this.hover();
+    const jolt = still ? 0 : this.shake ** 2 * 0.55; this.shake = Math.max(0, this.shake - dt * 1.7);
+    const kick = new THREE.Vector3((Math.random() - 0.5) * jolt, (Math.random() - 0.5) * jolt, (Math.random() - 0.5) * jolt);
+    this.camera.position.add(kick);
     this.composer.render(dt);
+    this.camera.position.sub(kick);
   }
 
   /** Buildings between the camera and the one being shown duck out of the way. */

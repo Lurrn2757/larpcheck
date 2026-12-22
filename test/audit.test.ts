@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import test from "node:test";
 import { chooseModels, investigate, newProgress, planClaims, type Ask } from "../src/agents.ts";
-import { parseFiles, runnable, safeFiles, writeTest } from "../src/makers.ts";
+import { asBody, parseFiles, runnable, safeFiles, writeTest } from "../src/makers.ts";
 import { askGemini } from "../src/gemini.ts";
 import { checkEvidence } from "../src/evidence.ts";
 import { parseRepoUrl, scope, untar, type Repo } from "../src/repo.ts";
@@ -176,4 +176,10 @@ test("a check that is cut off carries on from its last finished turn", async () 
   const verdict = await investigate(script([accuse], [["rule", { ruling: "upheld", note: "ok" }]]), models, repo, claim, () => {}, time(), parked);
   assert.equal(verdict.status, "fake");
   assert.equal(verdict.steps, 1);
+});
+
+test("a test sent as a whole function still runs", async () => {
+  const run = (code: string) => new (Object.getPrototypeOf(async () => {}).constructor)("t", asBody(code))(7);
+  for (const code of ["return t;", "async function(t) { return t; }", "async (t) => { return t; };", "export default async function check(t) {\n return t;\n}", "```js\nasync t => t\n```"]) assert.equal(await run(code), 7, code);
+  assert.equal(asBody("const f = async (x) => x;\nreturn f(t);"), "const f = async (x) => x;\nreturn f(t);");
 });
