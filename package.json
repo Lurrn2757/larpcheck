@@ -1,0 +1,26 @@
+{
+  "name": "larpcheck",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "An AI agent that checks whether a GitHub repo really does what its README claims.",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --experimental-strip-types --test test/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.24.0",
+    "@netlify/blobs": "^11.1.15",
+    "@netlify/functions": "^7.1.1",
+    "diff": "^9.0.0",
+    "es-module-lexer": "^3.0.6",
+    "esbuild": "^0.28.2",
+    "three": "^0.188.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/three": "^0.188.0",
+    "typescript": "^7.1.2"
+  }
+}

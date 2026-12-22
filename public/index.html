@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LarpCheck: is that repo real?</title>
+<meta name="description" content="AI agents read a GitHub repo and check whether it does what its README claims.">
+<meta name="theme-color" content="#1b1533">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><path d='M7 4h18v24H7z' fill='%23ffc65c'/><path d='M11 9h4v4h-4zm6 0h4v4h-4zm-6 7h4v4h-4zm6 0h4v4h-4z' fill='%231b1533'/></svg>">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,600;12..96,800&family=DM+Mono&display=swap">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<canvas id="city" aria-label="A 3D city where each building is a file in the repo"></canvas>
+<div id="overlay" aria-hidden="true"></div>
+<div id="tooltip" hidden></div>
+
+<header class="intro">
+  <p class="name">LarpCheck</p>
+  <h1>Is that repo real, or a film set?</h1>
+  <p class="lede">Paste a GitHub link. AI agents read the code and check whether it does what the README says.</p>
+  <form id="form">
+    <label class="hidden" for="url">GitHub repo link</label>
+    <input id="url" name="url" placeholder="github.com/owner/repo" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+    <button id="go">Check it</button>
+  </form>
+  <button id="sample" type="button">Try it on a fake startup we made</button>
+  <p class="own">This city is LarpCheck's own code. Each building is a file.</p>
+</header>
+
+<aside id="panel" aria-label="Results">
+  <p id="source"></p>
+  <p id="status" class="status" role="status"></p>
+  <div id="result" hidden><s id="before" hidden></s><strong id="score"></strong><span id="score-label"></span></div>
+  <button id="all" class="big" hidden></button>
+  <button id="patch" class="again" hidden>Download the fix as a patch</button>
+  <p id="can" class="note" hidden></p>
+  <ol id="claims"></ol>
+</aside>
+<section id="workshop" aria-label="Rebuilding a fake feature" hidden>
+  <div class="shop-top"><h2 id="shop-claim"></h2><button id="shop-close" class="again">Close</button></div>
+  <ol id="shop-steps"></ol>
+  <div class="shop-main">
+    <div class="pane code"><p id="code-title"></p><pre id="code" tabindex="0"></pre></div>
+    <div class="pane app"><p id="app-title"></p><div id="stage"></div><p id="narration" role="status"></p></div>
+  </div>
+</section>
+<script type="module" src="/app.js"></script>
+</body>
+</html>

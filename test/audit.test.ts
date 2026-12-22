@@ -1,0 +1,140 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { gunzipSync } from "node:zlib";
+import test from "node:test";
+import { chooseModels, investigate, planClaims, type Ask } from "../src/agents.ts";
+import { parseFiles, runnable, safeFiles, writeTest } from "../src/makers.ts";
+import { makeGemini } from "../src/gemini.ts";
+import { checkEvidence } from "../src/evidence.ts";
+import { parseRepoUrl, scope, untar, type Repo } from "../src/repo.ts";
+import { larpScore } from "../src/score.ts";
+import type { VerifyEvent } from "../src/types.ts";
+
+const files = new Map([
+  ["README.md", ["# App", "Predicts moods with deep learning."]],
+  ["src/mood.js", ["export function mood() {", "  return Math.random() > 0.5 ? 'happy' : 'sad';", "}"]],
+]);
+const repo: Repo = { owner: "o", repo: "r", ref: "HEAD", sha: "a".repeat(40), subdir: "", files };
+const claim = { id: "c1", text: "Predicts moods with deep learning", quote: "Predicts moods with deep learning." };
+const models = chooseModels(false);
+const time = () => ({ wrapUpAt: Date.now() + 5000, signal: AbortSignal.timeout(5000), reviewSignal: AbortSignal.timeout(5000) });
+
+/** Plays back tool calls in order, as the model would. */
+const script = (...turns: [string, object][][]): Ask => {
+  let at = 0;
+  return async () => ({ content: turns[at++].map(([name, input], i) => ({ type: "tool_use", id: `t${at}${i}`, name, input })) }) as never;
+};
+
+test("repo links", () => {
+  assert.deepEqual(parseRepoUrl("https://github.com/a/b.git"), { owner: "a", repo: "b", ref: "HEAD", subdir: "" });
+  assert.deepEqual(parseRepoUrl("github.com/a/b/tree/main/x/y"), { owner: "a", repo: "b", ref: "main", subdir: "x/y" });
+  for (const bad of ["", "hello", "https://evil.com/a/b/c", "a/..", "a/b/tree/main/../../x"]) assert.throws(() => parseRepoUrl(bad), bad);
+});
+
+test("reads a real git archive, including its commit and long paths", () => {
+  const dir = mkdtempSync(join(tmpdir(), "larp-"));
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: dir });
+  const deep = `${"long-folder-name/".repeat(8)}file.js`;
+  mkdirSync(join(dir, deep, ".."), { recursive: true });
+  writeFileSync(join(dir, deep), "one\ntwo\n");
+  writeFileSync(join(dir, "README.md"), "# hi\r\nthere");
+  writeFileSync(join(dir, "pic.bin"), Buffer.from([1, 0, 2]));
+  git("init", "-q"); git("add", "."); git("commit", "-qm", "x");
+  const archive = git("archive", "--format=tar.gz", "--prefix=repo-abc/", "HEAD");
+  const result = untar(gunzipSync(archive));
+  assert.equal(result.sha, git("rev-parse", "HEAD").toString().trim());
+  assert.deepEqual(result.files.get(deep), ["one", "two"]);
+  assert.deepEqual(result.files.get("README.md"), ["# hi", "there"]);
+  assert.equal(result.files.has("pic.bin"), false);
+  assert.deepEqual([...scope(result.files, "long-folder-name").keys()], [deep.replace("long-folder-name/", "")]);
+});
+
+test("invented quotes are rejected and wrong line numbers are fixed", () => {
+  const { kept, rejected } = checkEvidence(files, [
+    { path: "src/mood.js", line: 40, quote: "return Math.random() > 0.5" },
+    { path: "src/mood.js", line: 1, quote: "model.predict(text)" },
+    { path: "nope.js", line: 1, quote: "anything" },
+  ]);
+  assert.equal(kept.length, 1);
+  assert.equal(kept[0].line, 2);
+  assert.equal(rejected, 2);
+});
+
+test("claims the README never made are dropped", async () => {
+  const ask = script([["record_claims", { claims: [claim, { text: "Cures boredom", quote: "Cures boredom" }] }]]);
+  assert.deepEqual((await planClaims(ask, models, repo, AbortSignal.timeout(1000))).map((c) => c.text), [claim.text]);
+});
+
+const accuse: [string, object] = ["submit_verdict", { status: "fake", reason: "It flips a coin.", evidence: [{ path: "src/mood.js", line: 2, quote: "return Math.random() > 0.5 ? 'happy' : 'sad';" }] }];
+
+test("an accusation is reviewed, and each step is streamed", async () => {
+  const events: VerifyEvent[] = [];
+  const ask = script([["search_code", { query: "predict" }], ["read_file", { path: "src/mood.js" }]], [accuse], [["rule", { ruling: "upheld", note: "No model anywhere." }]]);
+  const verdict = await investigate(ask, models, repo, claim, (e) => events.push(e), time());
+  assert.equal(verdict.status, "fake");
+  assert.equal(verdict.review, "upheld");
+  assert.deepEqual(events.map((e) => e.type), ["search", "read", "challenge"]);
+});
+
+test("the reviewer can overturn an accusation", async () => {
+  const verdict = await investigate(script([accuse], [["rule", { ruling: "unproven", note: "Labelled demo." }]]), models, repo, claim, () => {}, time());
+  assert.equal(verdict.status, "unproven");
+  assert.equal(verdict.review, "overturned");
+});
+
+test("a verdict with only invented proof doesn't count", async () => {
+  const ask = script([["submit_verdict", { status: "real", reason: "Trust me.", evidence: [{ path: "src/mood.js", line: 1, quote: "tf.loadModel()" }] }]]);
+  const verdict = await investigate(ask, models, repo, claim, () => {}, time());
+  assert.equal(verdict.status, "unproven");
+  assert.equal(verdict.rejected, 1);
+});
+
+test("score", () => {
+  assert.equal(larpScore(["real", "fake", "partial", "unproven"]), 50);
+  assert.equal(larpScore(["unproven"]), null);
+});
+
+test("the same agents run on Gemini, which gets its own turns back untouched", async () => {
+  const sent: any[] = [];
+  const replies = [
+    [{ thoughtSignature: "sig-1", functionCall: { id: "g1", name: "read_file", args: { path: "src/mood.js" } } }],
+    [{ functionCall: { name: "submit_verdict", args: { ...accuse[1], status: "partial" } } }],
+  ];
+  const fetcher = (async (_url: string, init: RequestInit) => {
+    sent.push(JSON.parse(String(init.body)));
+    return Response.json({ candidates: [{ content: { role: "model", parts: replies[sent.length - 1] } }] });
+  }) as unknown as typeof fetch;
+  const verdict = await investigate(makeGemini("key", fetcher), chooseModels(true), repo, claim, () => {}, time());
+  assert.equal(verdict.status, "partial");
+  assert.equal(verdict.model, "gemini-3.8-flash");
+  assert.deepEqual(sent[1].contents[1].parts, replies[0]);
+  assert.equal(sent[1].contents[2].parts[0].functionResponse.id, "g1");
+  assert.match(sent[1].contents[2].parts[0].functionResponse.response.output, /2\|   return Math\.random/);
+});
+
+test("only small web files with ordinary paths are accepted", () => {
+  const files = safeFiles({ "src/a.js": "1", "../b.js": "2", "/etc/c.js": "3", "a/../../d.js": "4", "run.sh": "5", "ok.css": "6", "n.js": 7 });
+  assert.deepEqual(Object.keys(files), ["src/a.js", "ok.css"]);
+});
+
+test("reads the builder's files, and ignores one that was cut off", () => {
+  const files = parseFiles('<file path="./src/a.js">\nconst a = "<b>";\n</file>\n<file path="x.css">\n```css\nb{}\n```\n</file>\n<file path="src/c.js">\nconst c');
+  assert.deepEqual(files, { "src/a.js": 'const a = "<b>";\n', "x.css": "b{}\n" });
+});
+
+test("knows which projects can run in the browser", () => {
+  const page = ["index.html", ['<script type="module" src="./a.js"></script>']] as const;
+  assert.ok("files" in runnable(new Map([page, ["a.js", ['import { b } from "./b.js";']]] as any)));
+  assert.ok("why" in runnable(new Map([page, ["a.js", ['import React from "react";']]] as any)));
+  assert.ok("why" in runnable(new Map([["a.js", ["1"]]])));
+});
+
+test("a feature that can't exist in a browser is refused, not faked", async () => {
+  const ask = script([["write_test", { possible: false, why: "It needs a server.", contract: "", checks: "", test: "" }]]);
+  const plan = await writeTest(ask, "m", claim, "", {}, "", AbortSignal.timeout(1000));
+  assert.equal(plan.possible, false);
+  assert.equal(plan.why, "It needs a server.");
+});

@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MoodMuse</title>
+<link rel="stylesheet" href="./style.css">
+</head>
+<body>
+<header><h1>MoodMuse</h1><p id="community"></p></header>
+<main>
+  <textarea id="entry" placeholder="How was your day?"></textarea>
+  <div class="actions"><button id="analyse">Analyse my mood</button><button id="export">Export CSV</button></div>
+  <p id="mood"></p>
+  <h2>Mood trends</h2>
+  <div id="trends"></div>
+  <h2>Journal</h2>
+  <ul id="history"></ul>
+</main>
+<script type="module" src="./src/main.js"></script>
+</body>
+</html>
