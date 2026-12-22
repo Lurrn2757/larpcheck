@@ -4,7 +4,7 @@ import { loadRepo } from "../../src/repo.ts";
 import { refFrom } from "../../src/server.ts";
 
 export default async (req: Request) => {
-  try { return Response.json(runnable((await loadRepo(refFrom(await req.json()), AbortSignal.timeout(40_000))).files)); }
+  try { return Response.json(runnable((await loadRepo(refFrom(await req.json()), AbortSignal.timeout(25_000))).files)); }
   catch (error) { console.error(error); return Response.json({ why: "its code couldn't be loaded" }); }
 };
 

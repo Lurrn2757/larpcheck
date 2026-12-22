@@ -17,10 +17,12 @@ async function post(apiKey: string, model: string, method: string, body: object,
 
 const settings = (model: string, maxOutputTokens: number) => ({ maxOutputTokens, ...(model.startsWith("gemini-3") && { thinkingConfig: { thinkingLevel: "low" } }) });
 
-/** Streams plain text, for the agent that writes code. */
-export async function streamGemini(apiKey: string, model: string, system: string, prompt: string, onText: (text: string) => void, signal: AbortSignal): Promise<string> {
+export const CARRY_ON = "You were cut off. Carry on from exactly the next character. Repeat nothing, and add no comment.";
+
+/** Streams plain text, for the agent that writes code. `sofar` is what it wrote before being cut off. */
+export async function streamGemini(apiKey: string, model: string, system: string, prompt: string, sofar: string, onText: (text: string) => void, signal: AbortSignal): Promise<string> {
   const res = await post(apiKey, model, "streamGenerateContent?alt=sse", {
-    systemInstruction: { parts: [{ text: system }] }, contents: [{ role: "user", parts: [{ text: prompt }] }], generationConfig: settings(model, 16_000),
+    systemInstruction: { parts: [{ text: system }] }, contents: [{ role: "user", parts: [{ text: prompt }] }, ...(sofar ? [{ role: "model", parts: [{ text: sofar }] }, { role: "user", parts: [{ text: CARRY_ON }] }] : [])], generationConfig: settings(model, 16_000),
   }, signal);
   const decoder = new TextDecoder();
   let rest = "", all = "";

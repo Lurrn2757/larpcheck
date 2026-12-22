@@ -16,7 +16,7 @@ export function chooseModels(gemini: boolean, claude: boolean): Models {
   return { planner: careful, investigator: fast, reviewer: other, tester: !claude ? "gemini-3.6-flash" : gemini ? "claude-sonnet-5-5" : "claude-haiku-5-5", builder: careful };
 }
 export const MAX_CLAIMS = 6;
-const MAX_TURNS = 9;
+const MAX_TURNS = 8;
 
 /** The one SDK method we use, so tests can stand in for the model. */
 export type Ask = (body: Anthropic.MessageCreateParamsNonStreaming, signal: AbortSignal, /** A model that must not answer. */ avoid?: string) => Promise<Anthropic.Message>;
@@ -167,54 +167,55 @@ function runSearch(repo: Repo, query: string) {
   return { hits: [...hits], total, output: total ? `${total} matches\n${rows.join("\n")}` : "No matches." };
 }
 
+/** Everything an investigation needs to carry on in a later request. */
+export interface Progress { messages: Anthropic.MessageParam[]; turns: number; steps: number; searches: number; model: string; /** Reached, but not reviewed yet. */ accusation?: Verdict }
+export const newProgress = (claim: Claim): Progress => ({
+  messages: [{ role: "user", content: `Claim: ${claim.text}\nREADME wording: "${claim.quote}"` }], turns: 0, steps: 0, searches: 0, model: "",
+});
+
+/** Updates `progress` only after each finished turn, so a cut-off turn can simply be asked again. */
 export async function investigate(
-  ask: Ask, models: Models, repo: Repo, claim: Claim, emit: (event: VerifyEvent) => void,
-  time: { wrapUpAt: number; signal: AbortSignal; reviewSignal: AbortSignal },
+  ask: Ask, models: Models, repo: Repo, claim: Claim, emit: (event: VerifyEvent) => void, signal: AbortSignal, progress = newProgress(claim),
 ): Promise<Verdict> {
-  const messages: Anthropic.MessageParam[] = [
-    { role: "user", content: `Claim: ${claim.text}\nREADME wording: "${claim.quote}"` },
-  ];
+  const { messages } = progress;
   const system: Anthropic.TextBlockParam[] = [{
     type: "text", text: `${INVESTIGATOR}\n\n<files note="path (line count)">\n${fileList(repo)}\n</files>`,
     cache_control: { type: "ephemeral" },
   }];
-  let steps = 0;
-  let searches = 0;
-  let model = models.investigator;
+  if (progress.accusation) return review(progress.accusation);
 
-  for (let turn = 1; turn <= MAX_TURNS; turn++) {
-    const last = turn === MAX_TURNS || Date.now() > time.wrapUpAt;
+  while (progress.turns < MAX_TURNS) {
+    const last = progress.turns === MAX_TURNS - 1;
     const message = await ask({
       model: models.investigator, max_tokens: 4000, system, messages,
       tools: last ? [SUBMIT] : [READ_FILE, SEARCH_CODE, SUBMIT],
-    }, time.signal);
+    }, signal);
+    progress.turns++;
+    progress.model = message.model ?? models.investigator;
 
-    model = message.model ?? model;
     const submitted = findTool(message, "submit_verdict");
     if (submitted) return settle(submitted.input as Record<string, unknown>);
 
     const calls = message.content.filter((b): b is Anthropic.ToolUseBlock => b.type === "tool_use");
     messages.push({ role: "assistant", content: message.content });
     if (!calls.length) {
-      if (last) break;
       messages.push({ role: "user", content: "Use a tool. If you're done, call submit_verdict." });
       continue;
     }
     const results: Anthropic.ToolResultBlockParam[] = calls.map((call) => {
-      steps++;
+      progress.steps++;
       return { type: "tool_result", tool_use_id: call.id, content: runTool(call) };
     });
-    const nextIsLast = turn + 1 >= MAX_TURNS || Date.now() > time.wrapUpAt;
-    messages.push({ role: "user", content: nextIsLast
+    messages.push({ role: "user", content: progress.turns === MAX_TURNS - 1
       ? [...results, { type: "text", text: "Time is up. Call submit_verdict now with what you have." }]
       : results });
   }
-  return { status: "unproven", reason: "The agent ran out of time before it could settle this one.", evidence: [], rejected: 0, review: "not-needed", steps, model };
+  return { status: "unproven", reason: "The agent used all its turns before it could settle this one.", evidence: [], rejected: 0, review: "not-needed", steps: progress.steps, model: progress.model };
 
   function runTool(call: Anthropic.ToolUseBlock): string {
     const input = (call.input ?? {}) as Record<string, unknown>;
     if (call.name === "search_code") {
-      searches++;
+      progress.searches++;
       const query = text(input.query, 120);
       const found = runSearch(repo, query);
       emit({ type: "search", query, hits: found.hits.slice(0, 24), total: found.total });
@@ -245,16 +246,24 @@ export async function investigate(
       reason = `The agent leaned towards "${status}", but none of its proof matched a real line of code, so it doesn't count.`;
       status = "unproven";
     }
-    if (status === "missing" && searches < 2) {
+    if (status === "missing" && progress.searches < 2) {
       reason = "The agent found no code for this, but it didn't search enough to be sure.";
       status = "unproven";
     }
-    const verdict: Verdict = { status, reason, evidence, rejected, review: "not-needed", steps, model };
+    const verdict: Verdict = { status, reason, evidence, rejected, review: "not-needed", steps: progress.steps, model: progress.model };
     if (status !== "fake" && status !== "missing") return verdict;
 
+    progress.accusation = verdict;
+    return review(verdict);
+  }
+
+  async function review(verdict: Verdict): Promise<Verdict> {
     emit({ type: "challenge" });
-    try { return await challenge(ask, models, repo, claim, verdict, time.reviewSignal); }
-    catch { return { ...verdict, review: "unavailable" }; }
+    try { return await challenge(ask, models, repo, claim, verdict, signal); }
+    catch (error) {
+      if (signal.aborted) throw error;
+      return { ...verdict, review: "unavailable" };
+    }
   }
 }
 

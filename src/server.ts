@@ -1,6 +1,7 @@
 import Anthropic from "@anthropic-ai/sdk";
+import { getStore } from "@netlify/blobs";
 import { chooseModels, type Ask, type Models } from "./agents.ts";
-import { askGemini, GeminiError, streamGemini } from "./gemini.ts";
+import { askGemini, CARRY_ON, GeminiError, streamGemini } from "./gemini.ts";
 import type { Write } from "./makers.ts";
 import { UserError, type RepoRef } from "./repo.ts";
 import type { Claim } from "./types.ts";
@@ -18,6 +19,22 @@ function claudeAccess(): { apiKey: string; baseURL?: string } | null {
 
 /** When each model can be asked again after refusing. Free plans have low limits per model, so the next one often still works. */
 const resting = new Map<string, { until: number; why: string }>();
+const board = () => getStore({ name: "models", consistency: "strong" });
+
+/** Requests run on separate machines, so what one learns about a busy model is shared with the rest. */
+export async function readBoard(): Promise<void> {
+  try {
+    const shared = (await board().get("resting", { type: "json" })) as Record<string, { until: number; why: string }> | null;
+    for (const [model, note] of Object.entries(shared ?? {})) if (note.until > (resting.get(model)?.until ?? 0)) resting.set(model, note);
+  } catch { /* Each machine then learns for itself. */ }
+}
+function rest(model: string, ms: number, why: string) {
+  resting.set(model, { until: Date.now() + ms, why });
+  void (async () => { try { await board().setJSON("resting", Object.fromEntries(resting)); } catch { /* Only this machine knows, then. */ } })();
+}
+
+/** The host stops every request at 30 seconds, so work pauses just before that. */
+export const deadline = () => AbortSignal.timeout(25_500);
 
 /** Asks the preferred model, then the others in turn, until one answers. */
 async function relay<T>(preferred: string, avoid: string | undefined, signal: AbortSignal, call: (model: string) => Promise<T>, started = () => false): Promise<T> {
@@ -32,12 +49,11 @@ async function relay<T>(preferred: string, avoid: string | undefined, signal: Ab
         if (signal.aborted || started()) throw error;
         const status = error instanceof GeminiError || error instanceof Anthropic.APIError ? error.status : undefined;
         console.warn(`${model} failed, trying the next model.`, error instanceof Error ? error.message : error);
-        const rest = status === 400 || status === 401 || status === 403 || status === 404 ? 600_000 : status === 429 ? 12_000 : 5_000;
-        resting.set(model, { until: Date.now() + rest, why: String(status ?? "too slow") });
+        rest(model, status === 400 || status === 401 || status === 403 || status === 404 ? 600_000 : status === 429 ? 15_000 : 40_000, String(status ?? "too slow"));
       }
     }
     const next = Math.min(...order.map((m) => resting.get(m)?.until ?? 0)) - Date.now();
-    if (next > 15_000) throw new UserError(`The AI services refused this check (${order.map((m) => `${m}: ${resting.get(m)?.why}`).join(", ")}).`);
+    if (next > 60_000) throw new UserError(`The AI services refused this check (${order.map((m) => `${m}: ${resting.get(m)?.why}`).join(", ")}).`);
     await new Promise<void>((done, fail) => {
       const timer = setTimeout(done, Math.max(next, 300));
       signal.addEventListener("abort", () => { clearTimeout(timer); fail(new UserError("The AI services are busy right now. Try again in a minute.")); }, { once: true });
@@ -48,7 +64,7 @@ async function relay<T>(preferred: string, avoid: string | undefined, signal: Ab
 export function makeTeam(): { ask: Ask; models: Models } {
   const models = chooseModels(Boolean(geminiKey()), Boolean(claudeAccess()));
   const ask: Ask = (body, signal, avoid) => relay(body.model, avoid, signal, async (model) => {
-    const patience = AbortSignal.any([signal, AbortSignal.timeout(model.startsWith("gemini") ? 14_000 : 30_000)]);
+    const patience = AbortSignal.any([signal, AbortSignal.timeout(body.max_tokens > 5000 ? 22_000 : 11_000)]);
     return model.startsWith("gemini") ? askGemini(geminiKey(), { ...body, model }, patience) : askClaude({ ...body, model }, patience);
   });
   return { ask, models };
@@ -57,17 +73,17 @@ export function makeTeam(): { ask: Ask; models: Models } {
 /** The model that writes code, and a way to tell which one ended up doing it. */
 export function makeWriter(avoid?: string): { write: Write; used: () => string } {
   let used = "";
-  const write: Write = (system, prompt, onText, signal) => {
+  const write: Write = (system, prompt, onText, signal, sofar = "") => {
     let begun = false;
     const text = (piece: string) => { begun = true; onText(piece); };
     return relay(chooseModels(Boolean(geminiKey()), Boolean(claudeAccess())).builder, avoid, signal, async (model) => {
       used = model;
       // Stop waiting for a model that hasn't written anything, but never cut off one that has.
-      const silence = new AbortController(), timer = setTimeout(() => { if (!begun) silence.abort(); }, 16_000);
+      const silence = new AbortController(), timer = setTimeout(() => { if (!begun) silence.abort(); }, 10_000);
       const either = AbortSignal.any([signal, silence.signal]);
       try {
-        if (model.startsWith("gemini")) return await streamGemini(geminiKey(), model, system, prompt, text, either);
-        const stream = new Anthropic({ ...claudeAccess()!, maxRetries: 0 }).messages.stream({ model, max_tokens: 16_000, system, messages: [{ role: "user", content: prompt }], output_config: { effort: "low" } }, { signal: either });
+        if (model.startsWith("gemini")) return await streamGemini(geminiKey(), model, system, prompt, sofar, text, either);
+        const stream = new Anthropic({ ...claudeAccess()!, maxRetries: 0 }).messages.stream({ model, max_tokens: 16_000, system, messages: resume(prompt, sofar), output_config: { effort: "low" } }, { signal: either });
         stream.on("text", text);
         return await stream.finalText();
       } finally { clearTimeout(timer); }
@@ -75,6 +91,10 @@ export function makeWriter(avoid?: string): { write: Write; used: () => string }
   };
   return { write, used: () => used };
 }
+
+const resume = (prompt: string, sofar: string): Anthropic.MessageParam[] => [
+  { role: "user", content: prompt }, ...(sofar ? [{ role: "assistant" as const, content: sofar.trimEnd() }, { role: "user" as const, content: CARRY_ON }] : []),
+];
 
 async function askClaude(body: Anthropic.MessageCreateParamsNonStreaming, signal: AbortSignal): Promise<Anthropic.Message> {
   const client = new Anthropic({ ...claudeAccess()!, maxRetries: 0 });

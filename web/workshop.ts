@@ -21,6 +21,8 @@ export class Workshop {
   private changed: Files = {};
   private passed: { name: string; test: string }[] = [];
   private closed = false;
+  /** Claims whose last run failed, so saved work isn't replayed into the same dead end. */
+  private failed = new Set<string>();
   onLayout: () => void = () => {};
 
   constructor(private repo: RepoInfo, private source: Files) { $("shop-close").onclick = () => this.hide(); }
@@ -53,11 +55,13 @@ export class Workshop {
   }
 
   private async attempt(claim: Claim, finding: string, stage: HTMLElement, start: Files): Promise<Outcome> {
+    const fresh = this.failed.has(claim.id);
+    this.failed.add(claim.id);
     // 1 and 2: a test is only worth something if the fake fails it.
     let plan: TestPlan | null = null, problem = "", first = "";
     for (let tries = 0; tries < 2; tries++) {
       this.step(0, "now"); this.say("Writing a test…"); $("code-title").textContent = "The test, hidden from the builder";
-      const next = await this.ask<TestEvent>("/api/prove", { claim, finding, changed: this.changed, problem });
+      const next = await this.ask<TestEvent>("/api/prove", { claim, finding, changed: this.changed, problem, fresh });
       if (next.type !== "test") throw new Error("No test arrived. Try again.");
       if (!next.plan.possible) { this.step(0, "bad"); return this.stop(`This can't be made real in a browser alone. ${next.plan.why}`, true); }
       $("code").textContent = next.plan.test; this.step(0, "good", next.plan.checks || STEPS[0]); $("code-title").textContent = `The test, by ${next.plan.model}, hidden from the builder`;
@@ -77,9 +81,10 @@ export class Workshop {
       const code = $("code"); code.textContent = ""; $("code-title").textContent = "The real feature, being written"; this.say(failure ? `Last attempt: ${failure}` : "Writing the real feature…");
       let made: Files | null = null, trouble = "";
       try {
-        for await (const event of events<BuildEvent>("/api/build", { ...this.where(), claim, contract: plan.contract, testedBy: plan.model, changed: { ...this.changed, ...work }, failure })) {
+        for await (const event of events<BuildEvent>("/api/build", { ...this.where(), claim, contract: plan.contract, testedBy: plan.model, changed: { ...this.changed, ...work }, failure, fresh })) {
           if (this.closed) throw new Error("Stopped.");
           if (event.type === "code") { code.append(event.text); code.scrollTop = code.scrollHeight; }
+          if (event.type === "saved") $("code-title").textContent = "Saved code from an earlier run, tested again now";
           if (event.type === "error") trouble = event.message;
           if (event.type === "files") { made = event.files; model = event.model; }
         }
@@ -100,6 +105,7 @@ export class Workshop {
       if (this.closed) throw new Error("Stopped.");
       if (result.ok) {
         this.changed = { ...this.changed, ...work }; this.passed.push({ name: claim.text, test: plan.test });
+        this.failed.delete(claim.id);
         this.step(3, "good", "The rebuilt app passes"); this.say("It's real."); await pause(1900);
         this.hide();
         return { ok: true, message: tries === 1 ? "The original failed the test. The rebuilt app passed it first time." : `The original failed the test. The rebuilt app passed on attempt ${tries}.`, model, final: true };

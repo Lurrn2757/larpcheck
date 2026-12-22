@@ -95,7 +95,10 @@ async function verify(repo: RepoInfo, claim: Claim, i: number, id: number): Prom
   if (!verdict) {
     stamp.className = "stamp unproven"; stamp.textContent = "Not checked"; log.className = "reason"; log.textContent = problem;
     const again = make("button", "again", "Try again"); row.append(again);
-    again.addEventListener("click", () => { row.remove(); void verify(repo, claim, i, id); });
+    again.addEventListener("click", () => void (async () => {
+      again.remove(); row.remove();
+      if (await verify(repo, claim, i, id) && id === run) { finish(cases.map((c) => c.verdict)); await openWorkshop(repo, id); }
+    })());
     return null;
   }
   const v = verdict;
@@ -142,9 +145,10 @@ async function openWorkshop(repo: RepoInfo, id: number) {
     .then((r) => (r.ok ? (r.json() as Promise<SourceReply>) : { why: "its code couldn't be loaded" })).catch(() => ({ why: "its code couldn't be loaded" }));
   if (id !== run) return;
   if ("why" in reply) { can.hidden = false; can.textContent = `LarpCheck can also rebuild fake features, but not in this project, because ${reply.why}.`; return; }
-  const shop = (workshop = new Workshop(repo, reply.files));
+  const shop = workshop ?? (workshop = new Workshop(repo, reply.files));
   shop.onLayout = fit;
   for (const c of fixable) {
+    if (c.button) continue;
     c.button = make("button", "real-button", "Make it real") as HTMLButtonElement;
     c.button.addEventListener("click", () => void work([c], shop)); c.row.append(c.button);
   }

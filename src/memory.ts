@@ -18,3 +18,15 @@ export async function remember(kind: string, repo: Repo, detail: string, value: 
   try { await getStore("checks").setJSON(key(kind, repo, detail), value); }
   catch (error) { console.warn("Couldn't save this check", error); }
 }
+
+/** Half-finished work, kept under a random id between two requests. */
+export async function park(value: unknown): Promise<string> {
+  const id = crypto.randomUUID();
+  try { await getStore({ name: "parked", consistency: "strong" }).setJSON(id, value); return id; }
+  catch (error) { console.warn("Couldn't park this work", error); return ""; }
+}
+export async function unpark<T>(id: unknown): Promise<T | null> {
+  if (typeof id !== "string" || !/^[0-9a-f-]{36}$/.test(id)) return null;
+  try { return (await getStore({ name: "parked", consistency: "strong" }).get(id, { type: "json" })) as T | null; }
+  catch (error) { console.warn("Couldn't pick up parked work", error); return null; }
+}

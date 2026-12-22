@@ -18,12 +18,17 @@ export interface Verdict {
   reviewModel?: string;
 }
 
+/** The host's time limit was near. Ask again with this id and the work carries on. */
+export type More = { type: "more"; id: string };
+
 export type PlanEvent =
+  | More
   | { type: "repo"; owner: string; repo: string; sha: string; subdir: string; files: CityFile[]; omitted: number }
   | { type: "claims"; claims: Claim[] }
   | { type: "error"; message: string };
 
 export type VerifyEvent =
+  | More
   | { type: "read"; path: string; from: number; to: number }
   | { type: "search"; query: string; hits: string[]; total: number }
   | { type: "challenge" }
@@ -34,8 +39,10 @@ export type VerifyEvent =
 
 /** A test written from the README's promise, before anyone writes the feature. */
 export interface TestPlan { possible: boolean; why: string; contract: string; checks: string; test: string; model: string }
-export type TestEvent = { type: "test"; plan: TestPlan } | { type: "error"; message: string };
+export type TestEvent = More | { type: "test"; plan: TestPlan } | { type: "error"; message: string };
 export type BuildEvent =
+  | More
+  | { type: "saved"; at: string }
   | { type: "code"; text: string }
   | { type: "files"; files: Record<string, string>; model: string }
   | { type: "error"; message: string };

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import test from "node:test";
-import { chooseModels, investigate, planClaims, type Ask } from "../src/agents.ts";
+import { chooseModels, investigate, newProgress, planClaims, type Ask } from "../src/agents.ts";
 import { parseFiles, runnable, safeFiles, writeTest } from "../src/makers.ts";
 import { askGemini } from "../src/gemini.ts";
 import { checkEvidence } from "../src/evidence.ts";
@@ -21,7 +21,7 @@ const files = new Map([
 const repo: Repo = { owner: "o", repo: "r", ref: "HEAD", sha: "a".repeat(40), subdir: "", files };
 const claim = { id: "c1", text: "Predicts moods with deep learning", quote: "Predicts moods with deep learning." };
 const models = chooseModels(false, true);
-const time = () => ({ wrapUpAt: Date.now() + 5000, signal: AbortSignal.timeout(5000), reviewSignal: AbortSignal.timeout(5000) });
+const time = () => AbortSignal.timeout(5000);
 
 /** Plays back tool calls in order, as the model would. */
 const script = (...turns: [string, object][][]): Ask => {
@@ -161,4 +161,19 @@ test("when models refuse, others step in, and none reviews its own accusation", 
   assert.equal(verdict.model, "gemini-3.6-flash");
   assert.equal(verdict.reviewModel, "gemini-3-flash-preview");
   assert.deepEqual(asked, ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.6-flash", "gemini-3-flash-preview"]);
+});
+
+test("a check that is cut off carries on from its last finished turn", async () => {
+  const cut = new AbortController(), progress = newProgress(claim);
+  let turn = 0;
+  const first: Ask = async () => {
+    if (turn++) { cut.abort(); throw new Error("cut off"); }
+    return { model: "a", content: [{ type: "tool_use", id: "t1", name: "read_file", input: { path: "src/mood.js" } }] } as never;
+  };
+  await assert.rejects(investigate(first, models, repo, claim, () => {}, cut.signal, progress));
+  const parked = JSON.parse(JSON.stringify(progress));
+  assert.equal(parked.messages.length, 3);
+  const verdict = await investigate(script([accuse], [["rule", { ruling: "upheld", note: "ok" }]]), models, repo, claim, () => {}, time(), parked);
+  assert.equal(verdict.status, "fake");
+  assert.equal(verdict.steps, 1);
 });
